@@ -1,0 +1,47 @@
+# Сам выпускает новую версию Glide, когда в основной ветке меняется папка release/.
+# Как отключить: Actions → «Выпуск Glide» → «…» → Disable workflow, или удалить этот файл.
+name: Выпуск Glide
+on:
+  push:
+    paths: ['release/**']
+permissions:
+  contents: write # нужно только для создания релиза в этом репозитории
+concurrency:
+  group: glide-release
+jobs:
+  release:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Проверить и выпустить
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$1"; exit 1; }
+          git init -q src && cd src
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GH_REPO.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          cd release
+
+          ver=$(tr -d '[:space:]' < version.txt)
+          sha=$(tr -d '[:space:]' < sha256.txt)
+          [[ $ver =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "Версия должна быть вида 3.2.0"
+          [[ $sha =~ ^[0-9a-f]{64}$ ]] || die "В sha256.txt нет контрольной суммы"
+          [[ -s notes.md ]] || die "Нет описания notes.md"
+          [[ $(sha256sum < GlideSetup.exe | cut -d' ' -f1) == "$sha" ]] || die "SHA-256 установщика не совпадает с sha256.txt"
+
+          last=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          last=${last#v}
+          [[ $ver != "$last" && $(printf '%s\n' "$ver" "$last" | sort -V | tail -n1) == "$ver" ]] || die "Версия $ver не новее последней ($last)"
+
+          # Сначала черновик: Glide его не видит, пока файл не проверен
+          id=$(gh api "repos/$GH_REPO/releases" -f tag_name="v$ver" -f target_commitish="$GITHUB_SHA" \
+            -f name="Glide $ver" -F body=@notes.md -F draft=true --jq .id)
+          got=$(gh api -X POST "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=GlideSetup.exe" \
+            -H 'Content-Type: application/octet-stream' --input GlideSetup.exe --jq .digest)
+          [[ $got == "sha256:$sha" ]] || die "GitHub сообщил другую контрольную сумму. Релиз остался черновиком, Glide его не видит"
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq .html_url
